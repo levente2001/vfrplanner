@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import "./performance.test";
 import "./pohImport.test";
 import {
@@ -35,6 +37,8 @@ import {
 } from "../src/lib/weather/category";
 import {
   buildNavlogXlsxBytes,
+  readNavlogZipEntries,
+  NAVLOG_TEMPLATES,
   NAVLOG_LEG_LIMIT,
   NAVLOG_WAYPOINT_LIMIT,
 } from "../src/lib/xlsx/navlog";
@@ -389,29 +393,98 @@ const exportBase = {
   windDirection: 270,
   windSpeed: 15,
 };
-const cplNavlogText = new TextDecoder().decode(
-  buildNavlogXlsxBytes({ ...exportBase, navlogType: "CPL" }),
-);
-assert.match(cplNavlogText, /NAVIGATION LOG/);
-assert.match(cplNavlogText, /WP19/);
-assert.match(cplNavlogText, /Mag\. HDG/);
-assert.match(cplNavlogText, /121\.500/);
-const vfrNavlogText = new TextDecoder().decode(
-  buildNavlogXlsxBytes({ ...exportBase, navlogType: "VFR" }),
-);
-assert.match(vfrNavlogText, /NAVIGATION LOG/);
-assert.match(vfrNavlogText, /WP19/);
-assert.throws(
-  () =>
-    buildNavlogXlsxBytes({
-      ...exportBase,
-      waypoints: [
-        ...exportWaypoints,
-        { label: "WP20", lat: 47.20, lon: 19.20 },
-      ],
-      navlogType: "VFR",
-    }),
-  /up to 19 waypoints and 18 legs/,
-);
+// Compare the complete exported OOXML package to the actual SOP workbook.
+// Styles, media, printer settings, relationships and all other entries must
+// remain byte-identical. Only specifically designated blank cells may change.
+const decoder = new TextDecoder();
+const sheetPath = "xl/worksheets/sheet1.xml";
+const cellPattern = /<c\b([^>]*?)\/>|<c\b([^>]*?)>([\s\S]*?)<\/c>/g;
+function readCells(xml: string) {
+  const cells = new Map<string, { raw: string; attrs: string; inner: string }>();
+  for (const match of xml.matchAll(cellPattern)) {
+    const attrs = match[1] ?? match[2] ?? "";
+    const ref = /\br="([A-Z]+[0-9]+)"/.exec(attrs)?.[1];
+    if (ref) cells.set(ref, { raw: match[0], attrs, inner: match[3] ?? "" });
+  }
+  return cells;
+}
+for (const type of ["VFR", "CPL"] as const) {
+  const template = NAVLOG_TEMPLATES[type];
+  const bytes = new Uint8Array(readFileSync("public/" + template.path));
+  assert.equal(createHash("sha256").update(bytes).digest("hex"), template.sha256);
+  const original = await readNavlogZipEntries(bytes);
+  const exportedBytes = await buildNavlogXlsxBytes({
+    ...exportBase,
+    navlogType: type,
+    msaByLeg: exportLegs.map(() => 3500),
+  }, bytes);
+  const exported = await readNavlogZipEntries(exportedBytes);
+  assert.deepEqual(exported.map(e => e.name), original.map(e => e.name));
+  for (const entry of original) {
+    if (entry.name !== sheetPath) {
+      assert.deepEqual(exported.find(e => e.name === entry.name)?.data, entry.data, entry.name);
+    }
+  }
+  const originalSheet = decoder.decode(original.find(e => e.name === sheetPath)!.data);
+  const exportedSheet = decoder.decode(exported.find(e => e.name === sheetPath)!.data);
+  const before = readCells(originalSheet);
+  const after = readCells(exportedSheet);
+  assert.deepEqual([...after.keys()], [...before.keys()]);
+  const allowed = new Set<string>();
+  for (let i = 0; i < 19; i++) allowed.add("A" + (5 + 2 * i));
+  for (let i = 0; i < 18; i++) {
+    for (const column of type === "CPL" ? ["F","G","H","I","J","K","L"] : ["F","G","I","K"]) {
+      allowed.add(column + (6 + 2 * i));
+    }
+  }
+  for (let i = 0; i < 7; i++) allowed.add((type === "CPL" ? "K" : "J") + ((type === "CPL" ? 44 : 49) + i));
+  if (type === "VFR") { allowed.add("F46"); allowed.add("G46"); }
+  for (const [ref, cell] of before) {
+    const actual = after.get(ref)!;
+    if (actual.raw !== cell.raw) {
+      assert.ok(allowed.has(ref), "Unexpected changed cell: " + ref);
+      assert.equal(cell.inner, "", "Nonempty original input cell: " + ref);
+      assert.equal(actual.attrs.replace(/ t="inlineStr"$/, ""), cell.attrs, "Cell style or attributes changed: " + ref);
+    }
+  }
+  // With the changed input cells reverted, the entire worksheet XML must match.
+  const reverted = exportedSheet.replace(cellPattern, (raw, a, b) => {
+    const ref = /\br="([A-Z]+[0-9]+)"/.exec(a ?? b ?? "")?.[1];
+    return ref && allowed.has(ref) ? before.get(ref)!.raw : raw;
+  });
+  assert.equal(reverted, originalSheet);
+  assert.match(after.get("A5")!.inner, /WP1<\/t>/);
+  assert.match(after.get("A41")!.inner, /WP19<\/t>/);
+  assert.match(after.get("F6")!.inner, /min/);
+  assert.match(after.get("G6")!.inner, /<v>\d+<\/v>/);
+  assert.match(after.get(type === "CPL" ? "J6" : "I6")!.inner, /\d{3}<\/t>/);
+  if (type === "CPL") {
+    assert.match(after.get("L6")!.inner, /<v>3500<\/v>/);
+    assert.match(after.get("I6")!.inner, /270\/15/);
+    assert.match(after.get("K50")!.inner, /US gal/);
+  } else {
+    assert.match(after.get("F46")!.inner, /min/);
+    assert.match(after.get("G46")!.inner, /<v>\d+<\/v>/);
+    assert.match(after.get("J55")!.inner, /US gal/);
+  }
+  // XML metacharacters and Hungarian characters must survive inline strings.
+  const short = await buildNavlogXlsxBytes({
+    ...exportBase,
+    navlogType: type,
+    waypoints: [{ ...exportWaypoints[0]!, label: "Árvíz & <teszt>" }],
+    legs: [],
+    totalDistance: 0,
+    totalTime: 0,
+    totalFuel: 0,
+  }, bytes);
+  const shortSheet = decoder.decode((await readNavlogZipEntries(short)).find(e => e.name === sheetPath)!.data);
+  assert.match(readCells(shortSheet).get("A5")!.inner, /Árvíz &amp; &lt;teszt&gt;/);
+  assert.equal(readCells(shortSheet).get("A7")!.raw, before.get("A7")!.raw);
+  await assert.rejects(() => buildNavlogXlsxBytes({
+    ...exportBase,
+    waypoints: [...exportWaypoints, { label: "WP20", lat: 47.20, lon: 19.20 }],
+    navlogType: type,
+  }, bytes), /up to 19 waypoints and 18 legs/);
+}
 
 console.log("vfrplanner formula tests passed");
